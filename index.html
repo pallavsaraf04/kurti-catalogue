@@ -2007,6 +2007,7 @@ function renderAnalytics() {
   }
 
   var totalRevenue=0, totalPcs=0, bills={}, buyers={}, designs={}, monthly={}, fabrics={};
+  var returnsValue=0, returnsPcs=0; // credit notes / returns (negative lines) — already netted out of totalRevenue
 
   rows.forEach(function(r) {
     var bill      = (r[AN_BILL]  ||'').trim();
@@ -2018,14 +2019,19 @@ function renderAnalytics() {
     var billTotal = parseFloat(r[AN_TOTAL])  || 0;
     var isPlaceholder = dn.toUpperCase() === 'N/A'; // zero-Kurti-DN bills: full bill value, no real item
 
+    var isReturn = amount < 0 || qty < 0; // negative line = return / credit note
+    if (amount < 0) returnsValue += -amount;
+    if (qty    < 0) returnsPcs   += -qty;
+
     totalRevenue += amount;
     totalPcs     += qty;
 
-    if (!bills[bill])   bills[bill]   = {total:billTotal, buyer:buyer, date:date};
+    // Return lines (e.g. credit-note numbers) are not invoices — keep them out of the bill count
+    if (!isReturn && !bills[bill])   bills[bill]   = {total:billTotal, buyer:buyer, date:date};
     if (!buyers[buyer]) buyers[buyer] = {revenue:0, pcs:0, bills:{}};
     buyers[buyer].revenue += amount;
     buyers[buyer].pcs     += qty;
-    buyers[buyer].bills[bill] = true;
+    if (!isReturn) buyers[buyer].bills[bill] = true;
 
     var monthKey = date ? (date.split('-').slice(1).join(' ')) : 'Unknown';
     if (!monthly[monthKey]) monthly[monthKey] = {revenue:0, pcs:0};
@@ -2091,6 +2097,11 @@ function renderAnalytics() {
   if (!q) {
     html += '<div class="kpi-card wide"><span class="kpi-label">Unique Buyers</span><div class="kpi-value">'+buyerCount+'</div><div class="kpi-sub">parties billed</div></div>';
   }
+  // Returns box — value of goods returned via credit notes / logged returns (already deducted from Total Revenue above)
+  var grossSales = totalRevenue + returnsValue;
+  var returnPct  = grossSales > 0 ? (returnsValue / grossSales * 100) : 0;
+  html += '<div class="kpi-card wide"><span class="kpi-label">Returns</span><div class="kpi-value" style="color:var(--rose);">'+(returnsValue ? '&minus;' : '')+formatLakh(returnsValue)+'</div>'
+        + '<div class="kpi-sub">'+(returnsPcs ? returnsPcs+' PCS returned &middot; '+returnPct.toFixed(1)+'% of gross sales &middot; ' : '')+'already deducted from revenue</div></div>';
   html += '</div>';
 
   // Monthly revenue
