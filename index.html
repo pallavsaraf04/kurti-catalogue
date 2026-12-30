@@ -712,6 +712,18 @@
   .ord-val{flex:1;min-width:0;word-break:break-word;}
   .ord-rate-chip{display:inline-block;font-size:11px;font-weight:600;color:#7a6010;background:#fffbf0;border:1px solid var(--gold-light);border-radius:20px;padding:2px 10px;}
 
+  .ord-switch{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:10px 0;padding:12px 15px;background:var(--card-bg);border:1px solid var(--border);border-radius:13px;font-size:13px;font-weight:600;color:var(--ink);cursor:pointer;}
+  .ord-switch input{appearance:none;-webkit-appearance:none;width:44px;height:26px;border-radius:13px;background:#d9c3c9;position:relative;cursor:pointer;flex-shrink:0;transition:background 0.2s;}
+  .ord-switch input::after{content:'';position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;transition:left 0.2s;}
+  .ord-switch input:checked{background:#1e8e4e;}
+  .ord-switch input:checked::after{left:21px;}
+  .ord-disp-note{font-size:11px;color:#b090a0;margin-bottom:8px;}
+  .ord-status{font-size:12px;font-weight:700;border-radius:10px;padding:7px 10px;line-height:1.5;}
+  .ord-status small{display:block;font-weight:500;font-size:10px;opacity:0.85;word-break:break-word;}
+  .ord-status.done{background:#e8f7ee;color:#146c3a;}
+  .ord-status.part{background:#fffbf0;color:#7a6010;}
+  .ord-status.open{background:var(--rose-pale);color:var(--rose);}
+
   .ord-foot{padding:14px 18px 16px;background:var(--rose-pale);border-top:1px solid var(--border);}
   .ord-pdf-btn{width:100%;padding:14px;border:none;border-radius:14px;background:var(--ink);color:#fff;font-family:'DM Sans',sans-serif;font-size:13px;font-weight:700;letter-spacing:0.3px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;transition:all 0.2s;}
   .ord-pdf-btn:hover{background:#2d0f1a;}
@@ -896,6 +908,18 @@
       <select class="ord-select" id="ordersParty" onchange="ordRender()">
         <option value="">All parties</option>
       </select>
+      <label class="ord-switch">
+        <span>Check dispatch status</span>
+        <input type="checkbox" id="ordersDispatchToggle" onchange="ordToggleDispatch(this.checked)">
+      </label>
+      <div class="ord-disp-note" id="ordersDispatchNote"></div>
+      <div class="orders-filter-wrap" id="ordersStatusFilter" style="display:none;">
+        <div class="orders-pills" id="ordersStatusPills">
+          <button class="orders-pill active" data-status="all" onclick="ordSetStatus('all')">All designs</button>
+          <button class="orders-pill" data-status="pending" onclick="ordSetStatus('pending')">Pending</button>
+          <button class="orders-pill" data-status="done" onclick="ordSetStatus('done')">Completed</button>
+        </div>
+      </div>
       <div class="orders-filter-wrap">
         <div class="orders-pills" id="ordersPills">
           <button class="orders-pill active" data-recency="all" onclick="ordSetRecency('all')">All time</button>
@@ -2614,36 +2638,168 @@ function loadOrders() {
     document.getElementById('ordersToolbar').style.display = '';
     ordFillPartySelect();
     ordRender();
+    if (ordDispatchOn) ordLoadDispatch();
   });
 }
 
-function ordRefresh() {
-  ordersLoaded = false;
-  document.getElementById('ordersContent').innerHTML = '';
-  loadOrders();
+// ── Dispatch status (matched against Bill Line Items) ─────────────
+// A design counts as billed to an order when the DN matches, the party
+// matches and the bill date is on or after the order date.
+var ordDispatchOn = false, ordDispatchReady = false, ordStatusFilter = 'all';
+// Use when the order name and the Tally name differ completely:
+//   'name on order form': 'name on tally bill'   (both lower case)
+var ORD_PARTY_ALIASES = {};
+
+function ordToggleDispatch(on) {
+  ordDispatchOn = on;
+  document.getElementById('ordersStatusFilter').style.display = on ? '' : 'none';
+  document.getElementById('ordersDispatchNote').textContent = '';
+  if (on) ordLoadDispatch(); else ordRender();
 }
 
-function ordFillPartySelect() {
-  var sel = document.getElementById('ordersParty');
-  var current = sel.value;
-  var seen = {}, names = [];
-  ordersGroups.forEach(function(g) {
-    var k = ordPartyKey(g.party);
-    if (!seen[k]) { seen[k] = true; names.push(g.party); }
+function ordLoadDispatch() {
+  var note = document.getElementById('ordersDispatchNote');
+  ordDispatchReady = false;
+  note.textContent = 'Checking bills…';
+  ordRender();
+  loadAnalyticsData().then(function() {
+    ordComputeDispatch();
+    ordDispatchReady = true;
+    note.textContent = 'Matched by party + design no. on bills dated on or after the order.';
+    ordRender();
+  }).catch(function() {
+    note.textContent = 'Could not load bills. Switch off and on to retry.';
   });
-  names.sort(function(a, b) { return a.toLowerCase().localeCompare(b.toLowerCase()); });
-  sel.innerHTML = '<option value="">All parties</option>' +
-    names.map(function(n) { return '<option value="' + esc(ordPartyKey(n)) + '">' + esc(n) + '</option>'; }).join('');
-  sel.value = current;
-  if (sel.value !== current) sel.value = '';
 }
 
-function ordSetRecency(val) {
-  ordersRecency = val;
-  document.querySelectorAll('#ordersPills .orders-pill').forEach(function(p) {
-    p.classList.toggle('active', p.getAttribute('data-recency') === val);
+function ordSetStatus(val) {
+  ordStatusFilter = val;
+  document.querySelectorAll('#ordersStatusPills .orders-pill').forEach(function(p) {
+    p.classList.toggle('active', p.getAttribute('data-status') === val);
   });
   ordRender();
+}
+
+// Bill dates look like 27-Nov-26 (parsed by hand for Safari).
+function ordBillTs(s) {
+  var m = String(s || '').trim().match(/^(\d{1,2})[\- ]([A-Za-z]{3})[A-Za-z]*[\- ](\d{2,4})/);
+  if (m) {
+    var mo = 'janfebmaraprmayjunjulaugsepoctnovdec'.indexOf(m[2].toLowerCase());
+    if (mo >= 0) {
+      var y = +m[3]; if (y < 100) y += 2000;
+      return new Date(y, mo / 3, +m[1]).getTime();
+    }
+  }
+  var p = ordParseDate(s);
+  return p ? p.ts : 0;
+}
+
+function ordDnKey(s) { return String(s || '').toUpperCase().replace(/^\s*DN/, '').replace(/[^0-9A-Z]/g, ''); }
+
+function ordNameWords(s) {
+  var k = ordPartyKey(s);
+  k = ORD_PARTY_ALIASES[k] || k;
+  return k.replace(/\([^)]*\)/g, ' ').replace(/[^a-z0-9]+/g, ' ')
+          .replace(/\b(private|pvt|limited|ltd|llp|m s)\b/g, ' ').trim().split(/\s+/);
+}
+
+// "Mona Fab" matches "MONA FAB" and "Mona Fabrics"; "Samarth" matches "SAMARTH FASHION".
+function ordSameParty(orderName, billName) {
+  var a = ordNameWords(orderName), b = ordNameWords(billName);
+  if (!a[0] || a.length > b.length) return false;
+  return a.every(function(w, i) { return b[i].indexOf(w) === 0; });
+}
+
+// Allowed shortfall: up to 3 pcs for every 20 ordered.
+var ORD_SHORT_PCS = 3, ORD_SHORT_PER = 20;
+var ORD_SIZE_ORDER = ['XS','S','M','L','XL','XXL','3XL','4XL','5XL','6XL'];
+// Words that join the next word into one colour ("Chutney Green" = 1 colour).
+var ORD_COLOUR_PREFIX = ['chutney','royal','bottle','sea','navy','sky','dark','light','dusty','baby','peacock','parrot','hot','off','deep','pale','neon'];
+
+function ordCountSizes(s) {
+  var n = 0;
+  String(s || '').toUpperCase().replace(/\s*(-|\bTO\b)\s*/g, '-').split(/[,\/&\s]+/).forEach(function(part) {
+    if (!part) return;
+    var r = part.replace(/2XL/g, 'XXL').replace(/XXXL/g, '3XL').split('-');
+    var i = ORD_SIZE_ORDER.indexOf(r[0]), j = ORD_SIZE_ORDER.indexOf(r[r.length - 1]);
+    if (i >= 0 && j >= i) n += j - i + 1;
+  });
+  return n;
+}
+
+// Commas, slashes, "&" or "and" separate colours; otherwise each word is one.
+function ordCountColours(s) {
+  var n = 0;
+  String(s || '').toLowerCase().split(/[,\/&+\n]+|\band\b/).forEach(function(part) {
+    var w = part.trim().split(/\s+/).filter(Boolean);
+    w.forEach(function(x, i) { if (i === w.length - 1 || ORD_COLOUR_PREFIX.indexOf(x) === -1) n++; });
+  });
+  return n;
+}
+
+// Total pieces ordered: "5 sets each" = sets x sizes x colours; "40" = 40.
+function ordNeeded(d) {
+  var q = String(d.qty || '').trim();
+  var m = q.match(/^(\d+)\s*sets?\b/i);
+  if (m) {
+    var sizes = ordCountSizes(d.sizes), cols = ordCountColours(d.colour);
+    if (!sizes || !cols) return { pcs: null, how: '' };
+    return { pcs: +m[1] * sizes * cols,
+             how: m[1] + ' sets × ' + sizes + ' sizes × ' + cols + ' colour' + (cols > 1 ? 's' : '') };
+  }
+  m = q.match(/^(\d+)\s*(pcs?|pieces?)?$/i);
+  return { pcs: m ? +m[1] : null, how: '' };
+}
+
+function ordComputeDispatch() {
+  var byDn = {};
+  ordersGroups.slice().sort(function(a, b) { return a.ts - b.ts; }).forEach(function(g) {
+    g.designs.forEach(function(d) {
+      var nd = ordNeeded(d);
+      d.disp = { qty: 0, bills: [], billedTo: '', doneTs: 0, need: nd.pcs, how: nd.how };
+      var k = ordDnKey(d.dn);
+      if (k) (byDn[k] = byDn[k] || []).push({ g: g, d: d });
+    });
+  });
+
+  // one entry per bill + DN, oldest first
+  var lines = {};
+  analyticsRows.forEach(function(r) {
+    var dn = ordDnKey(r[AN_DN]), qty = parseInsightNum(r[AN_QTY]), ts = ordBillTs(r[AN_DATE]);
+    if (!byDn[dn] || qty <= 0 || !ts) return;   // returns are negative: ignored
+    var key = r[AN_BILL] + '|' + dn;
+    if (!lines[key]) lines[key] = { dn: dn, ts: ts, qty: 0, bill: r[AN_BILL].trim(), party: (r[AN_BUYER] || '').trim() };
+    lines[key].qty += qty;
+  });
+
+  Object.keys(lines).map(function(k) { return lines[k]; })
+    .sort(function(a, b) { return a.ts - b.ts; })
+    .forEach(function(l) {
+      var fit = byDn[l.dn].filter(function(o) { return o.g.ts && o.g.ts <= l.ts && ordSameParty(o.g.party, l.party); });
+      if (!fit.length) return;
+      // repeat orders: fill the oldest unfinished one first
+      var t = fit.filter(function(o) { return !o.d.disp.doneTs; })[0] || fit[fit.length - 1];
+      var x = t.d.disp;
+      x.qty += l.qty;
+      x.bills.push(l.bill);
+      x.billedTo = l.party;
+      if (!x.doneTs && (x.need === null || (x.need - x.qty) * ORD_SHORT_PER <= x.need * ORD_SHORT_PCS)) x.doneTs = l.ts;
+    });
+}
+
+function ordDays(from, to) { return Math.max(0, Math.round((to - from) / 86400000)); }
+function ordDayText(n) { return n + (n === 1 ? ' day' : ' days'); }
+
+function ordStatusHtml(g, d) {
+  var x = d.disp;
+  var calc = x.need === null ? '<small>Ordered quantity could not be worked out, so it is not checked</small>'
+           : '<small>Ordered ' + x.need + ' pcs' + (x.how ? ' (' + esc(x.how) + ')' : '') + '</small>';
+  var bills = x.bills.length ? '<small>' + esc(x.bills.join(', ')) + ' · ' + esc(x.billedTo) + '</small>' : '';
+  var billed = x.qty + (x.need === null ? '' : ' of ' + x.need) + ' pcs billed';
+  if (x.doneTs) return '<div class="ord-status done">&#9989; Completed · TAT ' + ordDayText(ordDays(g.ts, x.doneTs)) +
+    ' · ' + billed + calc + bills + '</div>';
+  return '<div class="ord-status ' + (x.qty ? 'part' : 'open') + '">Pending · ' + billed +
+    (g.ts ? ' · open ' + ordDayText(ordDays(g.ts, Date.now())) : '') + calc + bills + '</div>';
 }
 
 function ordKpi(val, label) {
@@ -2659,6 +2815,21 @@ function ordRender() {
   document.getElementById('ordersSummaryKpis').innerHTML =
     ordKpi(ordersGroups.length, 'Orders') + ordKpi(totalDesigns, 'Designs') + ordKpi(Object.keys(partySet).length, 'Parties');
 
+  var showDisp = ordDispatchOn && ordDispatchReady;
+  if (showDisp) {
+    var done = 0, tatSum = 0;
+    ordersGroups.forEach(function(g) {
+      g.designs.forEach(function(d) {
+        if (d.disp.doneTs) { done++; tatSum += ordDays(g.ts, d.disp.doneTs); }
+      });
+    });
+    document.getElementById('ordersSummaryKpis').innerHTML +=
+      ordKpi(done + '/' + totalDesigns, 'Completed') + ordKpi(done ? Math.round(tatSum / done) + 'd' : '—', 'Avg TAT');
+  }
+  function statusOk(d) {
+    return !showDisp || ordStatusFilter === 'all' || (ordStatusFilter === 'done') === !!d.disp.doneTs;
+  }
+
   if (!ordersGroups.length) {
     content.innerHTML = '<div class="orders-empty">' + (ordersSawNA
       ? 'The Sorting Sheet is returning <strong>#N/A</strong>, so there is nothing to show yet.<br><small>Open the sheet, check the formula in cell A2, then tap &#8635;.</small>'
@@ -2673,6 +2844,7 @@ function ordRender() {
   var list = ordersGroups.filter(function(g) {
     if (partyF && ordPartyKey(g.party) !== partyF) return false;
     if (cutoff && g.ts < cutoff) return false;
+    if (!g.designs.some(statusOk)) return false;
     if (!q) return true;
     if (g.party.toLowerCase().indexOf(q) !== -1) return true;
     return g.designs.some(function(d) {
@@ -2693,7 +2865,12 @@ function ordRender() {
     html +=     '<div class="ord-count">' + g.designs.length + ' design' + (g.designs.length !== 1 ? 's' : '') + '</div>';
     html +=   '</div>';
 
-    g.designs.forEach(function(d) {
+    if (showDisp && g.designs.every(function(d) { return d.disp.doneTs; })) {
+      var last = Math.max.apply(null, g.designs.map(function(d) { return d.disp.doneTs; }));
+      html += '<div class="ord-status done" style="border-radius:0;">&#9989; Full order completed · TAT ' + ordDayText(ordDays(g.ts, last)) + '</div>';
+    }
+
+    g.designs.filter(statusOk).forEach(function(d) {
       html += '<div class="ord-row">';
       html +=   '<div class="ord-thumbs">';
       if (d.ids.length) {
@@ -2710,6 +2887,7 @@ function ordRender() {
       if (d.sizes)  html += '<div class="ord-field"><span class="ord-label">Sizes</span><span class="ord-val">' + esc(d.sizes) + '</span></div>';
       if (d.qty)    html += '<div class="ord-field"><span class="ord-label">Qty</span><span class="ord-val">' + esc(d.qty) + '</span></div>';
       if (d.rate)   html += '<div class="ord-field"><span class="ord-label">Rate</span><span class="ord-val"><span class="ord-rate-chip">&#8377;' + esc(d.rate) + '</span></span></div>';
+      if (showDisp) html += ordStatusHtml(g, d);
       html +=   '</div>';
       html += '</div>';
     });
