@@ -2633,6 +2633,7 @@ function loadOrders() {
     var parsed = parseCSV(text);
     ordersGroups = ordBuildGroups(parsed.slice(1));
     ordersLoaded = true;
+    ordDispatchReady = false;   // new rows have no status yet
     document.getElementById('ordersStatus').style.display = 'none';
     document.getElementById('ordersSummaryBar').style.display = 'block';
     document.getElementById('ordersToolbar').style.display = '';
@@ -2747,6 +2748,13 @@ function ordNeeded(d) {
     return { pcs: +m[1] * sizes * cols,
              how: m[1] + ' sets × ' + sizes + ' sizes × ' + cols + ' colour' + (cols > 1 ? 's' : '') };
   }
+  // Per-colour sets, e.g. "Red-3 and green-5" = 8 sets x sizes
+  var per = q.match(/[a-z]+\s*-\s*\d+/gi);
+  if (per) {
+    var n = per.map(function(p) { return +p.match(/\d+/)[0]; }), sz = ordCountSizes(d.sizes);
+    if (sz) return { pcs: n.reduce(function(a, b) { return a + b; }, 0) * sz,
+                     how: '(' + n.join(' + ') + ') sets × ' + sz + ' sizes' };
+  }
   m = q.match(/^(\d+)\s*(pcs?|pieces?)?$/i);
   return { pcs: m ? +m[1] : null, how: '' };
 }
@@ -2800,6 +2808,36 @@ function ordStatusHtml(g, d) {
     ' · ' + billed + calc + bills + '</div>';
   return '<div class="ord-status ' + (x.qty ? 'part' : 'open') + '">Pending · ' + billed +
     (g.ts ? ' · open ' + ordDayText(ordDays(g.ts, Date.now())) : '') + calc + bills + '</div>';
+}
+
+function ordFillPartySelect() {
+  var sel = document.getElementById('ordersParty');
+  var current = sel.value;
+  var seen = {}, names = [];
+  ordersGroups.forEach(function(g) {
+    var k = ordPartyKey(g.party);
+    if (!seen[k]) { seen[k] = true; names.push(g.party); }
+  });
+  names.sort(function(a, b) { return a.toLowerCase().localeCompare(b.toLowerCase()); });
+  sel.innerHTML = '<option value="">All parties</option>' +
+    names.map(function(n) { return '<option value="' + esc(ordPartyKey(n)) + '">' + esc(n) + '</option>'; }).join('');
+  sel.value = current;
+  if (sel.value !== current) sel.value = '';
+}
+
+function ordSetRecency(val) {
+  ordersRecency = val;
+  document.querySelectorAll('#ordersPills .orders-pill').forEach(function(p) {
+    p.classList.toggle('active', p.getAttribute('data-recency') === val);
+  });
+  ordRender();
+}
+
+function ordRefresh() {
+  ordersLoaded = false;
+  analyticsLoaded = false;   // re-read bills too
+  document.getElementById('ordersContent').innerHTML = '';
+  loadOrders();
 }
 
 function ordKpi(val, label) {
